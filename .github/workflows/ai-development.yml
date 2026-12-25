@@ -1,0 +1,80 @@
+name: Autonomous AI Developer
+on:
+  schedule:
+    - cron: '30 2 * * *' # Runs daily at 08:00 AM IST
+  workflow_dispatch:     # Lets you trigger manually from your phone anytime
+
+permissions:
+  contents: write
+  pull-requests: write
+  issues: write
+
+jobs:
+  develop-next-issue:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '21'
+          cache: maven
+
+      - name: Pick oldest open ai-ready issue
+        id: issue
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          ISSUE_JSON=$(gh issue list --state open --label "ai-ready" --json number,title,body --jq 'sort_by(.number) | .[0]')
+          if [ -z "$ISSUE_JSON" ] || [ "$ISSUE_JSON" = "null" ]; then
+            echo "has_issue=false" >> $GITHUB_OUTPUT
+            exit 0
+          fi
+          echo "has_issue=true" >> $GITHUB_OUTPUT
+          echo "number=$(echo "$ISSUE_JSON" | jq -r '.number')" >> $GITHUB_OUTPUT
+          echo "title=$(echo "$ISSUE_JSON" | jq -r '.title')" >> $GITHUB_OUTPUT
+          {
+            echo "body<<EOF"
+            echo "$ISSUE_JSON" | jq -r '.body'
+            echo "EOF"
+          } >> $GITHUB_OUTPUT
+
+      - name: Run Gemini CLI to implement issue
+        if: steps.issue.outputs.has_issue == 'true'
+        uses: google-github-actions/run-gemini-cli@v0
+        with:
+          gemini_api_key: ${{ secrets.GEMINI_API_KEY }}
+          prompt: |
+            Read AGENTS.md carefully and follow every rule.
+            Implement GitHub Issue #${{ steps.issue.outputs.number }}: ${{ steps.issue.outputs.title }}
+
+            Requirements:
+            ${{ steps.issue.outputs.body }}
+
+            After writing the code and JUnit tests, run `mvn -B test` (if pom.xml exists) and fix any compilation or test failures until the build succeeds cleanly.
+
+      - name: Create Pull Request
+        if: steps.issue.outputs.has_issue == 'true'
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          if [ -z "$(git status --porcelain)" ]; then
+            echo "No changes generated."
+            exit 0
+          fi
+          BRANCH="ai/issue-${{ steps.issue.outputs.number }}"
+          git config user.name "ledgerflow-bot"
+          git config user.email "bot@users.noreply.github.com"
+          git checkout -b "$BRANCH"
+          git add .
+          git commit -m "feat: implement #${{ steps.issue.outputs.number }} - ${{ steps.issue.outputs.title }}"
+          git push origin "$BRANCH"
+          gh pr create \
+            --title "feat: ${{ steps.issue.outputs.title }} (#${{ steps.issue.outputs.number }})" \
+            --body "Automated implementation for #${{ steps.issue.outputs.number }}.\n\nCloses #${{ steps.issue.outputs.number }}" \
+            --base main \
+            --head "$BRANCH"
+          gh issue edit "${{ steps.issue.outputs.number }}" --remove-label "ai-ready" --add-label "in-review"
